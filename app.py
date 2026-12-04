@@ -4,7 +4,6 @@ import json
 import html
 import time
 import base64
-import textwrap
 from pathlib import Path
 from collections import Counter
 from itertools import combinations
@@ -13,7 +12,6 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
-import matplotlib.pyplot as plt
 import networkx as nx
 
 import onnxruntime as ort
@@ -566,6 +564,14 @@ MUSIC_COMPONENT_TEMPLATE = """
 """
 
 
+def show_html(markup, height):
+    # st.components.v1.html در نسخه‌های جدید منسوخ شده است
+    if hasattr(st, "iframe"):
+        st.iframe(markup, height=height)
+    else:
+        components.html(markup, height=height)
+
+
 @st.cache_resource(show_spinner=False)
 def load_audio_base64():
     return base64.b64encode(AUDIO_PATH.read_bytes()).decode("ascii")
@@ -581,7 +587,7 @@ def render_music_button():
             "__AUDIO_B64__",
             load_audio_base64(),
         )
-        components.html(component_html, height=0)
+        show_html(component_html, 1)
     except Exception as exc:
         st.warning(f"بارگذاری موسیقی ناموفق بود: {exc}")
 
@@ -905,74 +911,341 @@ def render_highlighted_text(text, entities):
 # ============================================================
 
 def create_entity_dataframe(entities):
-    rows = []
-    for item in entities:
-        rows.append({
-            "موجودیت": item["entity"],
-            "نوع": "شخص (PER)" if item["type"] == "PER" else "مکان (LOC)",
-            "موقعیت شروع": item["start"],
-            "موقعیت پایان": item["end"],
-        })
+    columns = ["موجودیت", "نوع", "تعداد", "شکل‌ها در متن", "اولین موقعیت"]
+    if not entities:
+        return pd.DataFrame(columns=columns)
 
-    if not rows:
-        return pd.DataFrame(columns=["موجودیت", "نوع", "تعداد", "موقعیت شروع", "موقعیت پایان"])
-
-    df = pd.DataFrame(rows)
-    grouped = (
-        df.groupby(["موجودیت", "نوع"], as_index=False)
-        .agg(
-            تعداد=("موجودیت", "count"),
-            **{
-                "موقعیت شروع": ("موقعیت شروع", "min"),
-                "موقعیت پایان": ("موقعیت پایان", "max"),
-            },
-        )
-        .sort_values(["نوع", "تعداد"], ascending=[True, False])
+    df = pd.DataFrame([
+        {
+            "موجودیت": item["name"],
+            "نوع": f'{LABEL_NAMES_FA[item["type"]]} ({item["type"]})',
+            "شکل": item["entity"],
+            "شروع": item["start"],
+        }
+        for item in entities
+    ])
+    grouped = df.groupby(["موجودیت", "نوع"], as_index=False).agg(
+        تعداد=("شکل", "count"),
+        **{
+            "شکل‌ها در متن": ("شکل", lambda s: "، ".join(dict.fromkeys(s))),
+            "اولین موقعیت": ("شروع", "min"),
+        },
     )
-    return grouped
+    return grouped.sort_values(["نوع", "تعداد"], ascending=[True, False])
 
 
 # ============================================================
-# 12. CO-OCCURRENCE GRAPH
+# 12. NAME UNIFICATION
 # ============================================================
 
-def build_cooccurrence_graph(text, entities, window=3):
-    sentences = sentence_spans(text)
-    per_by_sentence = {i: [] for i in range(len(sentences))}
+# عنوان‌هایی که حذفشان هویت شخص را تغییر نمی‌دهد.
+# «آقای» و «خانم» عمداً حذف نمی‌شوند، چون ممکن است دو نفر متفاوت یکی شوند.
+NEUTRAL_TITLES = {"موسیو", "مسیو", "کاپیتان", "سربازرس", "بازرس", "دکتر", "سرگرد", "سرهنگ"}
 
-    for ent in entities:
-        if ent["type"] != "PER":
+
+def clean_name(name):
+    name = name.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    return " ".join(name.split())
+
+
+def strip_titles(name):
+    words = clean_name(name).split()
+    while len(words) > 1 and words[0] in NEUTRAL_TITLES:
+        words = words[1:]
+    return " ".join(words)
+
+
+def parse_aliases(raw):
+    """هر خط: نام اصلی = نام دیگر، نام دیگر"""
+    aliases = {}
+    for line in raw.splitlines():
+        if "=" not in line:
             continue
-        for i, (start, end) in enumerate(sentences):
-            if ent["start"] < end and ent["end"] > start:
-                name = ent["entity"]
-                if name not in per_by_sentence[i]:
-                    per_by_sentence[i].append(name)
-                break
+        main, others = line.split("=", 1)
+        main = clean_name(main)
+        if not main:
+            continue
+        aliases[main] = main
+        for other in re.split(r"[،,]", others):
+            if clean_name(other):
+                aliases[clean_name(other)] = main
+    return aliases
 
+
+def unify_names(entities, aliases, auto_merge=True):
+    """به هر موجودیت کلید name (نام یکسان‌شده) اضافه می‌کند."""
+    full_names = {
+        strip_titles(e["entity"])
+        for e in entities
+        if e["type"] == "PER" and " " in strip_titles(e["entity"])
+    }
+    result = []
+    for item in entities:
+        surface = clean_name(item["entity"])
+        name = surface
+        if item["type"] == "PER" and auto_merge:
+            name = strip_titles(surface)
+            if " " not in name:
+                matches = [
+                    full for full in full_names
+                    if name in (full.split()[0], full.split()[-1])
+                ]
+                # فقط وقتی ادغام می‌کنیم که ابهامی وجود نداشته باشد
+                if len(matches) == 1:
+                    name = matches[0]
+        # جدول دستی همیشه اولویت دارد
+        name = aliases.get(surface) or aliases.get(strip_titles(surface)) or aliases.get(name) or name
+        result.append({**item, "name": name})
+    return result
+
+
+# ============================================================
+# 13. RELATION GRAPH
+# ============================================================
+
+CLUE_WORDS = [
+    "برادر", "خواهر", "همسر", "شوهر", "پدر", "مادر", "پسر", "دختر", "نامزد",
+    "دوست", "دشمن", "همکار", "دستیار", "وکیل", "خدمتکار", "وارث",
+    "قاتل", "مقتول", "مظنون", "شاهد",
+]
+COMMUNITY_COLORS = ["#3976C6", "#B4574E", "#8A63B8", "#C4862B", "#2F8F9D", "#7A7F3A", "#B0538A", "#566273"]
+
+
+def find_clues(quotes):
+    found = []
+    for word in CLUE_WORDS:
+        pattern = rf"(?<!\w){word}(?:ش|اش|\u200cاش|ی|\u200cی)?(?!\w)"
+        if any(re.search(pattern, q) for q in quotes):
+            found.append(word)
+    return found
+
+
+def build_relation_graph(text, entities, window=3, include_locations=True):
+    spans = sentence_spans(text)
+    per_sentence = []
     graph = nx.Graph()
-    for names in per_by_sentence.values():
-        for name in names:
-            graph.add_node(name)
 
-    for i in range(len(sentences)):
-        left = max(0, i - window + 1)
-        names = []
-        for j in range(left, i + 1):
-            names.extend(per_by_sentence[j])
-        names = list(dict.fromkeys(names))
+    for start, end in spans:
+        keys = []
+        for item in entities:
+            if not (start <= item["start"] < end):
+                continue
+            if item["type"] == "LOC" and not include_locations:
+                continue
+            key = (item["type"], item["name"])
+            if key not in graph:
+                graph.add_node(key, label=item["name"], type=item["type"], count=0)
+            graph.nodes[key]["count"] += 1
+            if key not in keys:
+                keys.append(key)
+        per_sentence.append(keys)
 
-        for a, b in combinations(names, 2):
-            if graph.has_edge(a, b):
-                graph[a][b]["weight"] += 1
-            else:
-                graph.add_edge(a, b, weight=1)
+    # هر جفت جمله فقط یک بار بررسی می‌شود؛ فاصله بیشتر یعنی وزن کمتر
+    for i in range(len(spans)):
+        for j in range(i, min(i + window, len(spans))):
+            pairs = set()
+            for a in per_sentence[i]:
+                for b in per_sentence[j]:
+                    if a == b or (a[0] == "LOC" and b[0] == "LOC"):
+                        continue
+                    pairs.add(tuple(sorted((a, b))))
+            if not pairs:
+                continue
+            quote = " ".join(text[s:t].strip() for s, t in spans[i:j + 1])
+            for a, b in sorted(pairs):
+                if not graph.has_edge(a, b):
+                    graph.add_edge(a, b, weight=0.0, evidence=[])
+                graph[a][b]["weight"] += 1 / (1 + j - i)
+                graph[a][b]["evidence"].append((j - i, i, quote))
+
+    for a, b, data in graph.edges(data=True):
+        # نزدیک‌ترین هم‌وقوعی‌ها اول نمایش داده می‌شوند
+        data["evidence"] = list(dict.fromkeys(q for _, _, q in sorted(data["evidence"])))
+        data["clues"] = find_clues(data["evidence"])
 
     return graph
 
 
+def filter_graph(graph, min_weight, max_nodes=60):
+    view = graph.copy()
+    view.remove_edges_from([
+        (a, b) for a, b, d in graph.edges(data=True) if d["weight"] < min_weight - 1e-9
+    ])
+    view.remove_nodes_from(list(nx.isolates(view)))
+    if view.number_of_nodes() > max_nodes:
+        top = sorted(view, key=lambda n: view.degree(n, weight="weight"), reverse=True)[:max_nodes]
+        view = view.subgraph(top).copy()
+        view.remove_nodes_from(list(nx.isolates(view)))
+    return view
+
+
+GRAPH_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<style>
+ body{margin:0;font-family:Vazirmatn,Tahoma,sans-serif;color:#303746;background:transparent}
+ .wrap{display:flex;gap:12px;flex-wrap:wrap}
+ .box{background:#FFFEFA;border:1px solid #E9DFC9;border-radius:16px;box-sizing:border-box}
+ .graph{flex:3 1 460px;min-width:0}
+ svg{width:100%;height:600px;display:block;touch-action:none;direction:ltr}
+ .panel{flex:1 1 250px;height:602px;overflow:auto;padding:14px;font-size:14px;line-height:2}
+ .node{cursor:grab} .edge{cursor:pointer}
+ text{font-family:Vazirmatn,Tahoma,sans-serif;font-size:14px;font-weight:700;fill:#26354D;
+      paint-order:stroke;stroke:#FFFEFA;stroke-width:4px;direction:rtl;pointer-events:none}
+ .dim{opacity:.12}
+ .item{cursor:pointer;border-bottom:1px solid #F0E8D6;padding:4px 0}
+ .quote{background:#FFF8E8;border-radius:10px;padding:6px 10px;margin:8px 0}
+ .clue{display:inline-block;background:#F5D991;border-radius:8px;padding:0 8px;margin:2px}
+ mark{background:#F7E3AD;border-radius:4px}
+ .muted{color:#7D7B72}
+</style></head><body>
+<div class="wrap">
+ <div class="box graph"><svg id="svg" viewBox="0 0 900 600"></svg></div>
+ <div class="box panel" id="panel"></div>
+</div>
+<script>
+const data = __DATA__;
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("svg"), panel = document.getElementById("panel");
+function make(tag, attrs, parent){const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);parent.appendChild(e);return e;}
+function add(tag, text, cls){const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;panel.appendChild(e);return e;}
+const edgeLayer=make("g",{},svg), nodeLayer=make("g",{},svg);
+const maxW=Math.max(...data.edges.map(e=>e.weight));
+
+data.edges.forEach(e=>{
+  const w=1.2+6*e.weight/maxW;
+  e.g=make("g",{class:"edge"},edgeLayer);
+  e.line=make("line",{stroke:e.clues.length?"#C49A45":"#9AA0AC","stroke-width":w,"stroke-opacity":.7},e.g);
+  e.hit=make("line",{stroke:"transparent","stroke-width":Math.max(14,w)},e.g);
+  e.g.addEventListener("click",ev=>{ev.stopPropagation();showEdge(e);});
+});
+
+data.nodes.forEach((n,i)=>{
+  n.g=make("g",{class:"node"},nodeLayer);
+  const r=n.r;
+  if(n.type==="LOC") make("rect",{x:-r,y:-r,width:2*r,height:2*r,rx:5,fill:n.color,stroke:"#fff","stroke-width":2},n.g);
+  else make("circle",{r:r,fill:n.color,stroke:"#fff","stroke-width":2},n.g);
+  make("text",{y:r+18,"text-anchor":"middle"},n.g).textContent=n.label;
+  let moved=false, start=null;
+  n.g.addEventListener("pointerdown",ev=>{start=[ev.clientX,ev.clientY];moved=false;n.g.setPointerCapture(ev.pointerId);});
+  n.g.addEventListener("pointermove",ev=>{
+    if(!start)return;
+    if(Math.hypot(ev.clientX-start[0],ev.clientY-start[1])>4)moved=true;
+    if(!moved)return;
+    const p=new DOMPoint(ev.clientX,ev.clientY).matrixTransform(svg.getScreenCTM().inverse());
+    n.x=p.x;n.y=p.y;draw();
+  });
+  n.g.addEventListener("pointerup",()=>{start=null;});
+  n.g.addEventListener("click",ev=>{ev.stopPropagation();if(!moved)showNode(i);});
+});
+
+function draw(){
+  data.nodes.forEach(n=>n.g.setAttribute("transform",`translate(${n.x},${n.y})`));
+  data.edges.forEach(e=>{const a=data.nodes[e.a],b=data.nodes[e.b];
+    [e.line,e.hit].forEach(l=>{l.setAttribute("x1",a.x);l.setAttribute("y1",a.y);l.setAttribute("x2",b.x);l.setAttribute("y2",b.y);});});
+}
+function focusOn(nodes, edges){
+  data.nodes.forEach((n,i)=>n.g.classList.toggle("dim",!nodes.has(i)));
+  data.edges.forEach(e=>e.g.classList.toggle("dim",!edges.has(e)));
+}
+function reset(){
+  data.nodes.forEach(n=>n.g.classList.remove("dim"));data.edges.forEach(e=>e.g.classList.remove("dim"));
+  panel.replaceChildren();
+  add("b","راهنما");
+  add("div","روی یک گره بزنید تا ارتباط‌هایش را ببینید.");
+  add("div","روی یک خط بزنید تا جمله‌های شاهد را ببینید.");
+  add("div","دایره: شخص، مربع: مکان. خط ضخیم‌تر: هم‌وقوعی قوی‌تر.");
+  add("div","خط طلایی: در جمله‌های شاهد، واژه‌ای مانند «برادر» یا «مظنون» آمده است.");
+}
+function highlight(parent, text, names){
+  const safe=names.map(s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).sort((a,b)=>b.length-a.length);
+  text.split(new RegExp("("+safe.join("|")+")")).forEach((part,i)=>{
+    const el=document.createElement(i%2?"mark":"span");el.textContent=part;parent.appendChild(el);});
+}
+function showEdge(e){
+  const a=data.nodes[e.a],b=data.nodes[e.b];
+  focusOn(new Set([e.a,e.b]),new Set([e]));
+  panel.replaceChildren();
+  add("b",a.label+" ↔ "+b.label);
+  add("div","وزن ارتباط: "+e.weight.toFixed(2),"muted");
+  if(e.clues.length){const d=add("div","واژه‌های سرنخ: ");e.clues.forEach(c=>{const s=document.createElement("span");s.className="clue";s.textContent=c;d.appendChild(s);});
+    add("div","این واژه‌ها لزوماً رابطه همین دو نفر را نشان نمی‌دهند.","muted");}
+  e.evidence.forEach(q=>highlight(add("div","","quote"),q,a.forms.concat(b.forms)));
+}
+function showNode(i){
+  const links=data.edges.filter(e=>e.a===i||e.b===i).sort((x,y)=>y.weight-x.weight);
+  focusOn(new Set([i,...links.flatMap(e=>[e.a,e.b])]),new Set(links));
+  panel.replaceChildren();
+  add("b",data.nodes[i].label);
+  add("div","تعداد اشاره: "+data.nodes[i].count,"muted");
+  links.forEach(e=>{const o=data.nodes[e.a===i?e.b:e.a];
+    add("div",o.label+" — وزن "+e.weight.toFixed(2)+(e.clues.length?" ("+e.clues.join("، ")+")":""),"item")
+      .addEventListener("click",()=>showEdge(e));});
+}
+svg.addEventListener("click",reset);
+draw();reset();
+</script></body></html>"""
+
+
+def render_graph_html(graph, entities):
+    nodes = list(graph.nodes())
+    index = {node: i for i, node in enumerate(nodes)}
+    pos = nx.spring_layout(graph, seed=42, k=2.2 / max(len(nodes), 1) ** 0.5, iterations=200, weight=None)
+
+    xs = [p[0] for p in pos.values()]
+    ys = [p[1] for p in pos.values()]
+
+    def scale(v, values, low, high):
+        span = max(values) - min(values)
+        return (low + high) / 2 if span == 0 else low + (v - min(values)) / span * (high - low)
+
+    # رنگ اشخاص بر اساس گروه‌هایی که بیشتر با هم دیده می‌شوند
+    people = graph.subgraph([n for n in nodes if n[0] == "PER"])
+    colors = {}
+    if people.number_of_edges():
+        groups = nx.community.louvain_communities(people, weight="weight", seed=42)
+    else:
+        groups = [set(people.nodes())]
+    for number, group in enumerate(sorted(groups, key=lambda g: (-len(g), sorted(g)))):
+        for node in group:
+            colors[node] = COMMUNITY_COLORS[number % len(COMMUNITY_COLORS)]
+
+    forms = {}
+    for item in entities:
+        forms.setdefault((item["type"], item["name"]), set()).add(item["entity"])
+
+    max_count = max(graph.nodes[n]["count"] for n in nodes)
+    payload = {
+        "nodes": [
+            {
+                "label": graph.nodes[n]["label"],
+                "type": n[0],
+                "count": graph.nodes[n]["count"],
+                "forms": sorted(forms.get(n, {n[1]})),
+                "r": 11 + 15 * (graph.nodes[n]["count"] / max_count) ** 0.5,
+                "color": LABEL_COLORS["LOC"] if n[0] == "LOC" else colors[n],
+                "x": scale(pos[n][0], xs, 90, 810),
+                "y": scale(pos[n][1], ys, 60, 530),
+            }
+            for n in nodes
+        ],
+        "edges": [
+            {
+                "a": index[a],
+                "b": index[b],
+                "weight": d["weight"],
+                "clues": d["clues"],
+                "evidence": d["evidence"][:8],
+            }
+            for a, b, d in graph.edges(data=True)
+        ],
+    }
+    # جلوگیری از بسته شدن تگ script توسط متن کاربر
+    encoded = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
+    return GRAPH_TEMPLATE.replace("__DATA__", encoded)
+
+
 # ============================================================
-# 13. SIDEBAR
+# 14. SIDEBAR
 # ============================================================
 
 with st.sidebar:
@@ -994,7 +1267,7 @@ with st.sidebar:
 
 
 # ============================================================
-# 14. LOAD MODEL
+# 15. LOAD MODEL
 # ============================================================
 
 try:
@@ -1015,7 +1288,7 @@ except Exception as exc:
 
 
 # ============================================================
-# 15. INPUT AREA
+# 16. INPUT AREA
 # ============================================================
 
 st.markdown(
@@ -1028,9 +1301,17 @@ example = (
     "آن‌ها در هتل کارلتون اقامت داشتند."
 )
 
+st.session_state.setdefault("input_text", example)
+
+
+def clear_input():
+    # تغییر مقدار ویجت فقط داخل callback مجاز است
+    st.session_state.pop("analysis_result", None)
+    st.session_state["input_text"] = ""
+
+
 user_text = st.text_area(
     "متن",
-    value=example,
     height=150,
     label_visibility="collapsed",
     placeholder="روایت خود را اینجا بنویسید...",
@@ -1047,22 +1328,17 @@ with col1:
     )
 
 with col2:
-    clear = st.button(
+    st.button(
         "پاک کردن",
+        on_click=clear_input,
         use_container_width=True,
     )
 
 with col3:
     st.caption("نام اشخاص و مکان‌ها به‌صورت خودکار شناسایی می‌شوند.")
 
-if clear:
-    st.session_state.pop("analysis_result", None)
-    st.session_state["input_text"] = ""
-    st.rerun()
-
-
 # ============================================================
-# 16. ANALYSIS
+# 17. ANALYSIS
 # ============================================================
 
 if analyze:
@@ -1074,7 +1350,7 @@ if analyze:
             # ایجاد یک جایگاه خالی برای صفحه انتظار تمام‌صفحه
             loader_placeholder = st.empty()
             
-            # نمایش صفحه انتظار ۵ ثانیه‌ای
+            # صفحه انتظار فقط تا پایان تحلیل نمایش داده می‌شود
             loader_placeholder.markdown(
                 """
                 <div class="full-screen-loader">
@@ -1084,12 +1360,6 @@ if analyze:
                 """,
                 unsafe_allow_html=True
             )
-            
-            # توقف ۵ ثانیه‌ای
-            time.sleep(5)
-            
-            # پاک کردن صفحه انتظار
-            loader_placeholder.empty()
 
             # شروع تحلیل
             start_time = time.perf_counter()
@@ -1102,6 +1372,7 @@ if analyze:
                 output_names,
             )
             inference_time = time.perf_counter() - start_time
+            loader_placeholder.empty()
 
             st.session_state["analysis_result"] = {
                 "text": user_text,
@@ -1110,13 +1381,14 @@ if analyze:
             }
 
         except Exception as exc:
+            loader_placeholder.empty()
             st.session_state.pop("analysis_result", None)
             st.error("در زمان تحلیل متن خطایی رخ داد.")
             st.exception(exc)
 
 
 # ============================================================
-# 17. DISPLAY RESULTS
+# 18. DISPLAY RESULTS
 # ============================================================
 
 result = st.session_state.get("analysis_result")
@@ -1161,65 +1433,88 @@ if result and result["text"] == user_text:
         unsafe_allow_html=True,
     )
 
+    # Name unification settings
+    with st.expander("یکسان‌سازی نام‌ها"):
+        auto_merge = st.checkbox("ادغام خودکار نام‌های بدون ابهام", value=True)
+        alias_text = st.text_area(
+            "ادغام دستی (هر خط: نام اصلی = نام دیگر، نام دیگر)",
+            placeholder="هرکول پوآرو = پوآرو، موسیو پوآرو",
+            key="alias_text",
+        )
+    named = unify_names(entities, parse_aliases(alias_text), auto_merge)
+
     # Entity table
     st.markdown('<div class="section-heading">☷ فهرست موجودیت‌ها</div>', unsafe_allow_html=True)
-    if entities:
-        grouped = create_entity_dataframe(entities)
+    if named:
+        grouped = create_entity_dataframe(named)
         st.dataframe(grouped, use_container_width=True, hide_index=True)
-
-        csv_data = grouped.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             "⬇ دانلود نتایج CSV",
-            data=csv_data,
+            data=grouped.to_csv(index=False).encode("utf-8-sig"),
             file_name="poirot_ner_entities.csv",
             mime="text/csv",
         )
     else:
         st.info("در این متن موجودیتی شناسایی نشد.")
 
-    # Advanced analysis
-    with st.expander("تحلیل تکمیلی و نمودارها", expanded=False):
-        if entities:
-            counts = Counter((x["entity"], x["type"]) for x in entities)
-            chart_df = pd.DataFrame([
+    # Relation graph
+    st.markdown('<div class="section-heading">🕸 گراف ارتباط‌ها</div>', unsafe_allow_html=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        window = st.slider("پنجره هم‌وقوعی (تعداد جمله)", 1, 5, 2)
+    with c2:
+        include_locations = st.checkbox("نمایش مکان‌ها", value=True)
+
+    graph = build_relation_graph(user_text, named, window, include_locations)
+
+    if graph.number_of_edges() == 0:
+        st.info("برای ساخت گراف، دست‌کم دو موجودیت نزدیک به هم لازم است.")
+    else:
+        top_weight = max(d["weight"] for _, _, d in graph.edges(data=True))
+        min_weight = st.slider(
+            "حداقل وزن ارتباط (برای حذف خط‌های ضعیف)",
+            0.0, float(np.ceil(top_weight)), 0.0, 0.1,
+        )
+        view = filter_graph(graph, min_weight)
+
+        if view.number_of_edges() == 0:
+            st.info("با این حداقل وزن ارتباطی باقی نمی‌ماند.")
+        else:
+            show_html(render_graph_html(view, named), 620)
+
+            edges_df = pd.DataFrame([
                 {
-                    "موجودیت": name,
-                    "تعداد": count,
-                    "نوع": "شخص" if kind == "PER" else "مکان",
+                    "از": a[1],
+                    "به": b[1],
+                    "وزن": round(d["weight"], 2),
+                    "واژه‌های سرنخ": "، ".join(d["clues"]),
+                    "اولین شاهد": d["evidence"][0],
                 }
+                for a, b, d in view.edges(data=True)
+            ]).sort_values("وزن", ascending=False)
+
+            with st.expander("جدول ارتباط‌ها"):
+                st.dataframe(edges_df, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "⬇ دانلود ارتباط‌ها CSV",
+                    data=edges_df.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="poirot_relations.csv",
+                    mime="text/csv",
+                )
+
+    # Frequency chart
+    if named:
+        with st.expander("نمودار فراوانی", expanded=False):
+            counts = Counter((x["name"], x["type"]) for x in named)
+            chart_df = pd.DataFrame([
+                {"موجودیت": name, "تعداد": count, "نوع": LABEL_NAMES_FA[kind]}
                 for (name, kind), count in counts.most_common(20)
             ])
-
-            st.markdown("#### فراوانی موجودیت‌ها")
             st.bar_chart(chart_df, x="موجودیت", y="تعداد", color="نوع")
-
-        graph = build_cooccurrence_graph(user_text, entities, window=3)
-        st.markdown("#### گراف هم‌وقوعی شخصیت‌ها")
-
-        if graph.number_of_nodes() >= 2 and graph.number_of_edges() > 0:
-            fig, ax = plt.subplots(figsize=(10, 7))
-            pos = nx.spring_layout(graph, seed=42, k=0.9)
-            sizes = [500 + graph.degree(n) * 250 for n in graph.nodes()]
-
-            nx.draw_networkx_nodes(graph, pos, node_size=sizes, alpha=0.85, ax=ax)
-            nx.draw_networkx_edges(
-                graph, pos,
-                width=[0.8 + graph[u][v]["weight"] * 0.7 for u, v in graph.edges()],
-                alpha=0.45, ax=ax
-            )
-            nx.draw_networkx_labels(graph, pos, font_size=9, ax=ax)
-            ax.axis("off")
-
-            st.pyplot(fig, use_container_width=True)
-            plt.close(fig)
-
-            st.caption("ارتباط در این گراف بر اساس هم‌وقوعی نام شخصیت‌ها در پنجره‌ای حداکثر سه‌جمله‌ای محاسبه شده است.")
-        else:
-            st.info("برای ساخت گراف، دست‌کم دو شخصیت نزدیک به هم لازم است.")
 
 
 # ============================================================
-# 18. FOOTER
+# 19. FOOTER
 # ============================================================
 
 st.markdown(
