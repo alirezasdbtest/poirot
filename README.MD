@@ -1,7 +1,16 @@
 # Poirot NER
 ### Persian Named Entity Recognition
 
-Poirot NER is a Persian Named Entity Recognition (NER) application built with **Streamlit** and powered by an optimized **ONNX INT8** model.
+---
+title: Poirot NER
+emoji: 🔎
+colorFrom: yellow
+colorTo: blue
+sdk: gradio
+sdk_version: 5.49.1
+app_file: app.py
+pinned: false
+---
 
 The application identifies and extracts named entities from Persian text, highlights them in context, and provides a structured summary of the detected entities.
 
