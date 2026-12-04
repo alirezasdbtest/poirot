@@ -1,8 +1,7 @@
-streamlit
+gradio==5.49.1
 numpy
 pandas
 networkx
 onnxruntime
 transformers
 huggingface_hub
- 
