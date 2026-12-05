@@ -1,8 +1,7 @@
-streamlit>=1.33
+streamlit>=1.40
+numpy
+pandas
+networkx>=3.0
 onnxruntime
 transformers
 huggingface_hub
-numpy
-pandas
-matplotlib
-networkx
