@@ -36,7 +36,7 @@ MAX_CHARS = 20000
 CPU_THREADS = min(os.cpu_count() or 2, 4)
 
 INTRO_SECONDS = 5
-MIN_LOADER_SECONDS = 3
+MIN_LOADER_SECONDS = 5
 ANALYZE_LABEL = "🔍 بررسی پرونده"
 INTRO_TEXT = ("Hastings, mon ami — AI is my detective’s cane: it illuminates the clues, "
               "but the heart of truth still belongs to humans")
