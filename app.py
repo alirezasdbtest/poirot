@@ -102,6 +102,7 @@ ALIAS_LOOKUP = {alias_key(a): main for main, items in ALIASES.items() for a in [
 # تشخیص نوع رابطه بر اساس کلیدواژه‌های جمله (ترتیب = اولویت)
 RELATION_RULES = [
     ("جنایت", "#C0392B", {"قتل", "کشت", "کشته", "قاتل", "مقتول", "جسد", "جنایت", "مظنون", "دزدید", "سرقت"}),
+    ("ناپدیدی", "#E056A0", {"ناپدید", "مفقود", "گمشده", "ربوده"}),
     ("خانواده", "#8E44AD", {"همسر", "همسرش", "برادر", "برادرش", "خواهر", "خواهرش", "پدر", "پدرش", "مادر", "مادرش", "پسر", "دختر", "ازدواج"}),
     ("گفت‌وگو", "#D35400", {"گفت", "پرسید", "پاسخ", "گفتگو", "صحبت", "نامه", "تلفن"}),
     ("سفر", "#2980B9", {"سفر", "رفت", "رفتند", "آمد", "آمدند", "رسید", "رسیدند", "بازگشت", "برگشت", "حرکت"}),
@@ -109,8 +110,10 @@ RELATION_RULES = [
     ("همراهی", "#B7860B", {"همراه", "همراهی", "دوست", "دوستش", "همکار", "ملاقات", "دیدار"}),
 ]
 DEFAULT_RELATION = ("هم‌رخدادی", "#9A8F7A")
+PLACE_RELATION = ("حضور در مکان", "#2ECC9A")
+PRONOUN_RELATION = ("ارجاع ضمیر (حدسی)", "#7F8CFF")
 RELATION_COLORS = {name: color for name, color, _ in RELATION_RULES}
-RELATION_COLORS[DEFAULT_RELATION[0]] = DEFAULT_RELATION[1]
+RELATION_COLORS.update([PLACE_RELATION, PRONOUN_RELATION, DEFAULT_RELATION])
 
 
 # ============================================================
@@ -311,12 +314,34 @@ def decode_chunk(chunk, base, tokenizer, session, id2label):
     return found
 
 
+PLACE_PREFIX = re.compile(
+    r"(?<!\w)(?:هتل|خیابان|میدان|ایستگاه|عمارت|رستوران|کافه)(?: +(?:گراند|بزرگ|رویال))? +$")
+
+
+def complete_span(text, item):
+    """موجودیت را تا مرز کامل واژه گسترش می‌دهد (مثلاً «پول» ← «متروپول»)."""
+    start, end = item["start"], item["end"]
+    while start < end and text[start].isspace():
+        start += 1
+    while start > 0 and text[start - 1].isalnum():
+        start -= 1
+    while end < len(text) and text[end].isalnum():
+        end += 1
+    if item["type"] == "LOC":
+        prefix = PLACE_PREFIX.search(text[:start])
+        if prefix:
+            start = prefix.start()
+    item["start"], item["end"] = start, end
+    return item
+
+
 def predict_entities(text, tokenizer, session, id2label):
     found = []
     for s_start, s_end in sentence_spans(text):
         for start, end in split_long_span(text, s_start, s_end, tokenizer):
             found += decode_chunk(text[start:end], start, tokenizer, session, id2label)
 
+    found = [complete_span(text, x) for x in found]
     merged = []
     for item in sorted(found, key=lambda x: (x["start"], x["end"])):
         if merged and item["start"] < merged[-1]["end"]:
@@ -350,19 +375,33 @@ def build_graph(text, entities):
             graph.add_node(name, type=ent["type"], count=0)
         graph.nodes[name]["count"] += 1
 
+    def link(a, b, relations, sentence):
+        if not graph.has_edge(a, b):
+            graph.add_edge(a, b, weight=0, relations=Counter(), evidence=[])
+        edge = graph[a][b]
+        edge["weight"] += 1
+        edge["relations"].update(relations)
+        edge["evidence"].append(sentence)
+
+    previous_people, previous_sentence = [], ""
     for start, end in sentence_spans(text):
-        names = sorted({e["entity"] for e in entities if start <= e["start"] < end})
-        if len(names) < 2:
-            continue
+        found = [e for e in entities if start <= e["start"] < end]
+        names = list(dict.fromkeys(e["entity"] for e in found))
+        people = [n for n in names if graph.nodes[n]["type"] == "PER"]
         sentence = text[start:end].strip()
-        relations = detect_relations(sentence)
         for a, b in combinations(names, 2):
-            if not graph.has_edge(a, b):
-                graph.add_edge(a, b, weight=0, relations=Counter(), evidence=[])
-            edge = graph[a][b]
-            edge["weight"] += 1
-            edge["relations"].update(relations)
-            edge["evidence"].append(sentence)
+            kinds = {graph.nodes[a]["type"], graph.nodes[b]["type"]}
+            if kinds == {"PER"}:
+                link(a, b, detect_relations(sentence), sentence)
+            else:
+                link(a, b, [PLACE_RELATION[0]], sentence)
+
+        # «آن‌ها» به اشخاص جمله قبل برمی‌گردد؛ فقط اولین شخص جمله فعلی وصل می‌شود
+        if people and re.search(r"(?<!\w)(آن ?ها|ایشان)(?!\w)", normalize_chars(sentence)):
+            for other in previous_people:
+                if other not in people:
+                    link(people[0], other, [PRONOUN_RELATION[0]], previous_sentence + " " + sentence)
+        previous_people, previous_sentence = people, sentence
     return graph
 
 
